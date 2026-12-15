@@ -93,7 +93,13 @@ pub(super) async fn maybe_install_msvc(
     opts: &InstallOpts<'_>,
     process: &Process,
 ) -> Result<()> {
-    let Some(plan) = do_msvc_check(opts, process) else {
+    let host_tuple = if let Some(tuple) = opts.default_host_tuple.as_ref() {
+        tuple.to_owned()
+    } else {
+        TargetTuple::from_host_or_build(process).to_string()
+    };
+
+    let Some(plan) = do_msvc_check(&host_tuple, process) else {
         return Ok(());
     };
 
@@ -103,7 +109,7 @@ pub(super) async fn maybe_install_msvc(
         md(term, MSVC_AUTO_INSTALL_MESSAGE);
         match choose_vs_install(process)? {
             Some(VsInstallPlan::Automatic) => {
-                match try_install_msvc(opts, process).await {
+                match try_install_msvc(&host_tuple, process).await {
                     Err(e) => {
                         // Make sure the console doesn't exit before the user can
                         // see the error and give the option to continue anyway.
@@ -178,18 +184,13 @@ pub(crate) enum VsInstallPlan {
 
 // Provide guidance about setting up MSVC if it doesn't appear to be
 // installed
-pub(crate) fn do_msvc_check(opts: &InstallOpts<'_>, process: &Process) -> Option<VsInstallPlan> {
+pub(crate) fn do_msvc_check(host_tuple: &str, process: &Process) -> Option<VsInstallPlan> {
     // Test suite skips this since it's env dependent
     if process.var("RUSTUP_INIT_SKIP_MSVC_CHECK").is_ok() {
         return None;
     }
 
     use cc::windows_registry;
-    let host_tuple = if let Some(tuple) = opts.default_host_tuple.as_ref() {
-        tuple.to_owned()
-    } else {
-        TargetTuple::from_host_or_build(process).to_string()
-    };
     let installing_msvc = host_tuple.contains("msvc");
     let have_msvc = windows_registry::find_tool(&host_tuple, "cl.exe").is_some();
     if installing_msvc && !have_msvc {
@@ -198,8 +199,10 @@ pub(crate) fn do_msvc_check(opts: &InstallOpts<'_>, process: &Process) -> Option
         // machine is i686 or x86_64 then it's OK to try an auto install.
         // Otherwise a manual install will be required.
         let has_any_vs = windows_registry::find_vs_version().is_ok();
-        let is_x86 = host_tuple.contains("i686") || host_tuple.contains("x86_64");
-        if is_x86 && !has_any_vs {
+        let is_installable = host_tuple.contains("i686")
+            || host_tuple.contains("x86_64")
+            || host_tuple.contains("aarch64");
+        if is_installable && !has_any_vs {
             Some(VsInstallPlan::Automatic)
         } else {
             Some(VsInstallPlan::Manual)
@@ -257,11 +260,11 @@ pub(crate) enum ContinueInstall {
 /// Returns `Ok(ContinueInstall::No)` if installing Visual Studio was successful
 /// but the rustup install should not be continued at this time.
 pub(crate) async fn try_install_msvc(
-    opts: &InstallOpts<'_>,
+    host_tuple: &str,
     process: &Process,
 ) -> Result<ContinueInstall> {
     // download the installer
-    let visual_studio_url = utils::parse_url("https://aka.ms/vs/17/release/vs_community.exe")?;
+    let visual_studio_url = utils::parse_url("https://aka.ms/vs/18/stable/vs_community.exe")?;
 
     let tempdir = tempfile::Builder::new()
         .prefix("rustup-visualstudio")
@@ -279,16 +282,21 @@ pub(crate) async fn try_install_msvc(
         // Display an interactive GUI focused on installing just the selected components.
         .arg("--focusedUi")
         // Add the English language pack
-        .args(["--addProductLang", "En-us"])
-        // Add the linker and C runtime libraries.
-        .args(["--add", "Microsoft.VisualStudio.Component.VC.Tools.x86.x64"]);
+        .args(["--addProductLang", "En-us"]);
+
+    // Add the linker and C runtime libraries.
+    if host_tuple.contains("aarch64") {
+        cmd.args(["--add", "Microsoft.VisualStudio.Component.VC.Tools.ARM64"]);
+    } else {
+        cmd.args(["--add", "Microsoft.VisualStudio.Component.VC.Tools.x86.x64"]);
+    }
 
     // It's possible an earlier or later version of the Windows SDK has been
     // installed separately from Visual Studio so installing it can be skipped.
     if !has_windows_sdk_libs(process) {
         cmd.args([
             "--add",
-            "Microsoft.VisualStudio.Component.Windows11SDK.26100",
+            "Microsoft.VisualStudio.Component.Windows11SDK.28000",
         ]);
     }
     info!("running the Visual Studio install");
@@ -318,7 +326,7 @@ pub(crate) async fn try_install_msvc(
                 // It's possible that the installer returned a non-zero exit code
                 // even though the required components were successfully installed.
                 // In that case we warn about the error but continue on.
-                let have_msvc = do_msvc_check(opts, process).is_none();
+                let have_msvc = do_msvc_check(&host_tuple, process).is_none();
                 let has_libs = has_windows_sdk_libs(process);
                 if have_msvc && has_libs {
                     warn!("Visual Studio is installed but a problem occurred during installation");
